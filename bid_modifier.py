@@ -2299,8 +2299,35 @@ html_content = """<!DOCTYPE html>
 </html>
 """
 
-output_file = Path("Automated_Bid_Modifier_Optimization_Docs.html")
+# Embed all PNGs from ./images/ directly as Base64 so the HTML is 100% standalone
+base_dir = Path(__file__).resolve().parent
+images_dir = base_dir / "images"
+
+# Maps HTML src paths to the exact filenames in your images/ folder
+image_map = {
+    "images/screenshot1_manual_iter1.png": "screenshot1_manual_iter1.png",
+    "images/screenshot2_bid_history.png": "screenshot2_bid_history.png",
+    "images/screenshot_raw_cost_impressions.png": "screenshot_raw_cost_impressions.png",
+    "images/screenshot3_spend_share.png": "screenshot4_spend_share.png",
+    "images/screenshot4_cpm_weekly.png": "screenshot5_cpm_weekly.png",
+    "images/screenshot5_june1_notes.png": "screenshot6_june1_notes.png",
+}
+
+for html_src, disk_name in image_map.items():
+    img_path = images_dir / disk_name
+    if not img_path.exists():
+        alt_path = images_dir / Path(html_src).name
+        if alt_path.exists():
+            img_path = alt_path
+    if img_path.exists():
+        b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+        html_content = html_content.replace(f'src="{html_src}"', f'src="data:image/png;base64,{b64}"')
+        print(f"Embedded: {img_path.name}")
+    else:
+        print(f"Warning - not found: {img_path}")
+
+output_file = base_dir / "Automated_Bid_Modifier_Optimization_Docs.html"
 output_file.write_text(html_content, encoding="utf-8")
 
-print(f"HTML documentation created successfully: {output_file.resolve()}")
-webbrowser.open(f"file://{output_file.resolve()}")
+print(f"Standalone HTML created successfully: {output_file}")
+webbrowser.open(output_file.as_uri())
