@@ -4094,3 +4094,174 @@ Join Media Spend Datasets (Phase 2): Once confirmed, I will ingest and join the 
 Happy to walk through the interactive charts in a quick review whenever works for you.
 Best regards,
 Naveen
+
+
+
+
+````````````````````````````
+
+%md
+### Step 3.5 — Yue’s Follow-Up Check: Does DMA Overlap Between Ultra Sheer & Beach Defense Change in Peak Summer vs. Off-Season Winter?
+**What we are testing:**
+Earlier we saw that over the full year, Ultra Sheer and Beach Defense sell in the same DMAs (`0.99` correlation). Here we split **2023–2025** into **Peak Summer (May–Aug, Wks 18–35)** vs. **Off-Season Winter (Nov–Feb, Wks 1–9 & 44–52)** to check:
+1. **Correlation & Concentration Shift:** Does Beach Defense concentrate into *fewer* warm DMAs in Winter (e.g., needing fewer DMAs to hit 80% of Winter sales)?
+2. **Top 20 & Top 60 DMA Overlap %:** How many of Ultra Sheer's Top 20 (and Top 60) DMAs are *also* in Beach Defense's Top 20 (and Top 60) during **Peak Summer** vs. **Off-Season Winter**?
+3. **Which Specific DMAs Differ?** Lists the exact cities that make the Top 25 for one product but not the other in Winter vs. Summer.
+
+
+from pyspark.sql import functions as F
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+TABLE = "`kvai-pro110033`.dev.circana_instore_ntg_aveeno_sun_protection_processed_20261117"
+
+PMAP_35 = {
+    "NEUTROGENA ULTRA SHEER SUN PRTCTN": "Ultra Sheer",
+    "NEUTROGENA BEACH DEFENSE SUN PRTCTN": "Beach Defense",
+}
+
+# 1. Load 2023-2025 complete years split into Peak Summer vs Off-Season Winter vs Shoulder
+df_35 = (
+    spark.table(TABLE)
+    .withColumn("Product", F.trim("Product"))
+    .filter((F.col("year").isin([2023, 2024, 2025])) & F.col("Product").isin(list(PMAP_35.keys())))
+    .groupBy("year", "week_end", "dma_id", "Geography", "Product")
+    .agg(F.sum("dollar_sales").cast("long").alias("dollar_sales"))
+    .withColumn("cal_week", F.least((((F.dayofyear("week_end") - 1) / 7).cast("int") + 1), F.lit(52)))
+    .withColumn(
+        "season",
+        F.when((F.col("cal_week") >= 18) & (F.col("cal_week") <= 35), "Peak Summer (May-Aug)")
+         .when((F.col("cal_week") <= 9) | (F.col("cal_week") >= 44), "Off-Season Winter (Nov-Feb)")
+         .otherwise("Shoulder (Mar-Apr, Sep-Oct)")
+    )
+    .groupBy("season", "dma_id", "Geography", "Product")
+    .agg(F.sum("dollar_sales").cast("long").alias("sales"))
+    .toPandas()
+)
+df_35["series"] = df_35["Product"].map(PMAP_35)
+
+seas_piv = df_35.pivot(index=["season", "dma_id", "Geography"], columns="series", values="sales").fillna(0).reset_index()
+
+# ------------------------------------------------------------------
+# TABLE 1: Peak Summer vs. Off-Season Winter Overlap Summary
+# ------------------------------------------------------------------
+def dmas_for_80pct(series_vals):
+    s = np.sort(series_vals)[::-1]
+    cum = np.cumsum(s) / s.sum() * 100
+    return int(np.argmax(cum >= 80) + 1)
+
+summary_rows = []
+diff_lists = {}
+
+for seas_name in ["Peak Summer (May-Aug)", "Shoulder (Mar-Apr, Sep-Oct)", "Off-Season Winter (Nov-Feb)"]:
+    sub = seas_piv[seas_piv["season"] == seas_name].copy()
+    corr_val = sub["Ultra Sheer"].corr(sub["Beach Defense"])
+
+    top20_us = set(sub.sort_values("Ultra Sheer", ascending=False).head(20)["Geography"])
+    top20_bd = set(sub.sort_values("Beach Defense", ascending=False).head(20)["Geography"])
+    ov20 = len(top20_us & top20_bd)
+
+    top60_us = set(sub.sort_values("Ultra Sheer", ascending=False).head(60)["Geography"])
+    top60_bd = set(sub.sort_values("Beach Defense", ascending=False).head(60)["Geography"])
+    ov60 = len(top60_us & top60_bd)
+
+    d80_us = dmas_for_80pct(sub["Ultra Sheer"].values)
+    d80_bd = dmas_for_80pct(sub["Beach Defense"].values)
+    bd_per_us = sub["Beach Defense"].sum() / sub["Ultra Sheer"].sum()
+
+    summary_rows.append({
+        "Season": seas_name,
+        "DMA Correlation (US vs BD)": round(corr_val, 4),
+        "Top 20 Overlap": f"{ov20}/20 ({ov20/20*100:.0f}%)",
+        "Top 60 Overlap": f"{ov60}/60 ({ov60/60*100:.0f}%)",
+        "DMAs for 80% Sales (Ultra Sheer)": d80_us,
+        "DMAs for 80% Sales (Beach Defense)": d80_bd,
+        "BD Sold per $1 Ultra Sheer": f"${bd_per_us:.2f}",
+    })
+
+    # Track Top 25 differences for Peak vs Winter
+    top25_us = set(sub.sort_values("Ultra Sheer", ascending=False).head(25)["Geography"])
+    top25_bd = set(sub.sort_values("Beach Defense", ascending=False).head(25)["Geography"])
+    diff_lists[seas_name] = (sorted(top25_us - top25_bd), sorted(top25_bd - top25_us))
+
+print("Table 1 — DMA Overlap Between Ultra Sheer & Beach Defense by Season (2023–2025):")
+display(pd.DataFrame(summary_rows))
+
+# ------------------------------------------------------------------
+# CHART 1: Side-by-Side DMA Scatter — Peak Summer vs Off-Season Winter
+# ------------------------------------------------------------------
+fig_ov = make_subplots(
+    rows=1, cols=2, horizontal_spacing=0.08,
+    subplot_titles=("<b>Peak Summer (May–Aug)</b>", "<b>Off-Season Winter (Nov–Feb)</b>"),
+)
+
+for col_idx, seas_name in enumerate(["Peak Summer (May-Aug)", "Off-Season Winter (Nov-Feb)"], start=1):
+    sub = seas_piv[seas_piv["season"] == seas_name].sort_values("Ultra Sheer", ascending=False).reset_index(drop=True)
+    sub["bd_ratio"] = np.where(sub["Ultra Sheer"] > 0, sub["Beach Defense"] / sub["Ultra Sheer"], 0)
+    sub["lbl"] = np.where(sub.index < 8, sub["Geography"], "")
+    avg_r = sub["Beach Defense"].sum() / sub["Ultra Sheer"].sum()
+
+    fig_ov.add_trace(
+        go.Scatter(
+            x=sub["Ultra Sheer"] / 1e6,
+            y=sub["Beach Defense"] / 1e6,
+            mode="markers+text",
+            text=sub["lbl"],
+            textposition="top center",
+            textfont=dict(size=8.5),
+            showlegend=False,
+            marker=dict(
+                size=np.clip(np.sqrt((sub["Ultra Sheer"] + sub["Beach Defense"]) / 1e6) * 5.0, 5, 28),
+                color=sub["bd_ratio"],
+                colorscale=[[0.0, "#54A24B"], [0.5, "#9CA3AF"], [1.0, "#F58518"]],
+                cmin=max(0.1, avg_r - 0.25), cmax=avg_r + 0.25,
+                line=dict(width=0.8, color="rgba(0,0,0,0.4)"),
+                opacity=0.88,
+            ),
+            customdata=list(zip(sub["Geography"], sub["bd_ratio"])),
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "Ultra Sheer: $%{x:.2f}M<br>"
+                "Beach Defense: $%{y:.2f}M<br>"
+                "BD per $1 US: $%{customdata[1]:.2f}"
+                "<extra></extra>"
+            ),
+        ),
+        row=1, col=col_idx
+    )
+
+    max_x = (sub["Ultra Sheer"].max() / 1e6) * 1.05
+    fig_ov.add_trace(
+        go.Scatter(
+            x=[0, max_x], y=[0, max_x * avg_r],
+            mode="lines", showlegend=False,
+            line=dict(color="gray", dash="dot", width=1.4),
+            hoverinfo="skip",
+        ),
+        row=1, col=col_idx
+    )
+    fig_ov.update_xaxes(title_text="Ultra Sheer Sales (USD Millions)", row=1, col=col_idx)
+    fig_ov.update_yaxes(title_text="Beach Defense Sales (USD Millions)" if col_idx == 1 else "", row=1, col=col_idx)
+
+fig_ov.update_layout(
+    template="plotly_white",
+    height=500,
+    title=dict(
+        text="<b>DMA Footprint Comparison: Peak Summer vs. Off-Season Winter (196 DMAs)</b><br>"
+             "<sup>Notice how in Winter (Right), Warm cities (Miami, LA, Tampa, Orlando) jump far above the dotted line for Beach Defense</sup>",
+        x=0.5, xanchor="center", y=0.97
+    ),
+    margin=dict(l=60, r=30, t=105, b=60),
+)
+fig_ov.show()
+
+# ------------------------------------------------------------------
+# PRINT SPECIFIC TOP-25 NON-OVERLAPPING DMAs (Peak vs Winter)
+# ------------------------------------------------------------------
+for s_lbl in ["Peak Summer (May-Aug)", "Off-Season Winter (Nov-Feb)"]:
+    only_us, only_bd = diff_lists[s_lbl]
+    print(f"\n--- {s_lbl} (Top 25 DMAs Comparison) ---")
+    print(f"  In Ultra Sheer Top 25 ONLY (dropped out of BD Top 25): {', '.join(only_us) if only_us else 'None'}")
+    print(f"  In Beach Defense Top 25 ONLY (jumped into BD Top 25):  {', '.join(only_bd) if only_bd else 'None'}")
