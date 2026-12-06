@@ -4265,3 +4265,393 @@ for s_lbl in ["Peak Summer (May-Aug)", "Off-Season Winter (Nov-Feb)"]:
     print(f"\n--- {s_lbl} (Top 25 DMAs Comparison) ---")
     print(f"  In Ultra Sheer Top 25 ONLY (dropped out of BD Top 25): {', '.join(only_us) if only_us else 'None'}")
     print(f"  In Beach Defense Top 25 ONLY (jumped into BD Top 25):  {', '.join(only_bd) if only_bd else 'None'}")
+
+
+
+```````````````````````````````````
+
+%md
+## Task 4: DMA Overlap & Algorithm Scope Decision Tables (Ultra Sheer vs. Beach Defense)
+
+### Step 4.1 — Dynamic `Top N DMAs` Selector & Season Definitions
+- Use the **`Top N DMAs`** dropdown at the top of the notebook (`20, 40, 60, 80, 100, 120, 150, 196`) to test any Pareto cutoff. Every table below updates automatically.
+- **Season Definitions (by Calendar Month across all 5 years 2022–2026):**
+  - **Peak Season:** May – Aug (Months `5–8`)
+  - **Shoulder Season:** Mar – Apr & Sep – Oct (Months `3–4, 9–10`)
+  - **Off-Season:** Nov – Feb (Months `11–12, 1–2`)
+
+
+from pyspark.sql import functions as F
+import numpy as np
+import pandas as pd
+
+# Create interactive Databricks dropdown widget
+dbutils.widgets.dropdown(
+    "top_n_dmas", "60",
+    ["20", "40", "60", "80", "100", "120", "150", "196"],
+    "Top N DMAs (Pareto Cutoff)"
+)
+TOP_N = int(dbutils.widgets.get("top_n_dmas"))
+print(f"Active Cutoff Selected: Top {TOP_N} DMAs")
+
+TABLE = "`kvai-pro110033`.dev.circana_instore_ntg_aveeno_sun_protection_processed_20261117"
+
+PMAP_4 = {
+    "NEUTROGENA SUN PRTCTN": "Total NTG Sun",
+    "NEUTROGENA ULTRA SHEER SUN PRTCTN": "Ultra Sheer",
+    "NEUTROGENA BEACH DEFENSE SUN PRTCTN": "Beach Defense",
+}
+
+# Load all 5 years cleanly (2022-2026), aggregated to (Year-Month x DMA x Product)
+df_base = (
+    spark.table(TABLE)
+    .withColumn("Product", F.trim("Product"))
+    .filter(F.col("Product").isin(list(PMAP_4.keys())))
+    .groupBy("week_end", "dma_id", "Geography", "Product")
+    .agg(F.sum("dollar_sales").cast("long").alias("dollar_sales"))
+    .withColumn("year", F.year("week_end"))
+    .withColumn("month", F.month("week_end"))
+    .withColumn("year_month", F.date_format("week_end", "yyyy-MM"))
+    .withColumn(
+        "season",
+        F.when(F.col("month").isin([5, 6, 7, 8]), "Peak Season (May-Aug)")
+         .when(F.col("month").isin([11, 12, 1, 2]), "Off-Season (Nov-Feb)")
+         .otherwise("Shoulder (Mar-Apr, Sep-Oct)")
+    )
+)
+
+# Monthly DMA table in Pandas (59 months x 196 DMAs)
+ym_dma_raw = (
+    df_base.groupBy("year", "month", "year_month", "season", "dma_id", "Geography", "Product")
+    .agg(
+        F.sum("dollar_sales").cast("long").alias("sales"),
+        F.avg("dollar_sales").alias("avg_wk_sales"),
+    )
+    .toPandas()
+)
+ym_dma_raw["series"] = ym_dma_raw["Product"].map(PMAP_4)
+
+ym_piv = ym_dma_raw.pivot_table(
+    index=["year", "month", "year_month", "season", "dma_id", "Geography"],
+    columns="series",
+    values="sales",
+    fill_value=0
+).reset_index()
+
+ym_avg_piv = ym_dma_raw.pivot_table(
+    index=["year", "month", "year_month", "season", "dma_id", "Geography"],
+    columns="series",
+    values="avg_wk_sales",
+    fill_value=0
+).reset_index().rename(columns={
+    "Ultra Sheer": "Ultra Sheer_avg_wk",
+    "Beach Defense": "Beach Defense_avg_wk",
+    "Total NTG Sun": "Total NTG Sun_avg_wk",
+})
+
+ym_df = ym_piv.merge(
+    ym_avg_piv[["year_month", "dma_id", "Ultra Sheer_avg_wk", "Beach Defense_avg_wk", "Total NTG Sun_avg_wk"]],
+    on=["year_month", "dma_id"]
+)
+
+# Overall 5-Year Fixed Baseline Top-N List (by Total NTG Sun)
+overall_dma = (
+    ym_df.groupby(["dma_id", "Geography"], as_index=False)[["Total NTG Sun", "Ultra Sheer", "Beach Defense"]]
+    .sum()
+    .sort_values("Total NTG Sun", ascending=False)
+    .reset_index(drop=True)
+)
+overall_dma["Overall_NTG_Rank"] = overall_dma.index + 1
+FIXED_TOP_N_SET = set(overall_dma.head(TOP_N)["Geography"])
+
+print(f"Loaded {ym_df['year_month'].nunique()} months ({ym_df['year_month'].min()} to {ym_df['year_month'].max()}) across {ym_df['dma_id'].nunique()} DMAs.")
+
+
+
+
+
+
+
+
+
+
+
+
+
+%md
+### Step 4.2 — Table 1 (Peak Season Overlap) & Table 2 (Off-Season Distinct / Non-Overlapping DMAs)
+**How overlap is tested for your selected `Top N DMAs`:**
+- Inside **Peak Season (May–Aug)** and **Off-Season (Nov–Feb)** separately, we take:
+  - **Ultra Sheer's Top N active DMAs** (sales > $0)
+  - **Beach Defense's Top N active DMAs** (sales > $0)
+- **Overlap (`Both`):** Cities that appear in Top N for *both* products.
+- **Distinct (`Ultra Sheer Only` / `Beach Defense Only`):** Cities that appear in Top N for one product, *but drop out of Top N for the other*!
+  *(Note: When `Top N = 196`, overlap is 100% unless a market has `$0` sales in that season—use `Rank_Diff` to spot markets that shift sharply.)*
+
+
+
+
+def build_season_overlap(season_label, top_n):
+    sub = (
+        ym_df[ym_df["season"] == season_label]
+        .groupby(["dma_id", "Geography"], as_index=False)
+        .agg({
+            "Ultra Sheer": "sum",
+            "Beach Defense": "sum",
+            "Total NTG Sun": "sum",
+            "Ultra Sheer_avg_wk": "mean",
+            "Beach Defense_avg_wk": "mean",
+        })
+    )
+    # Active (>0 sales) ranks per product in that season
+    us_active = sub[sub["Ultra Sheer"] > 0].sort_values("Ultra Sheer", ascending=False).reset_index(drop=True)
+    us_active["US_Rank"] = us_active.index + 1
+
+    bd_active = sub[sub["Beach Defense"] > 0].sort_values("Beach Defense", ascending=False).reset_index(drop=True)
+    bd_active["BD_Rank"] = bd_active.index + 1
+
+    merged = (
+        sub.merge(us_active[["dma_id", "US_Rank"]], on="dma_id", how="left")
+           .merge(bd_active[["dma_id", "BD_Rank"]], on="dma_id", how="left")
+    )
+    merged["In_US_TopN"] = merged["US_Rank"].fillna(999) <= top_n
+    merged["In_BD_TopN"] = merged["BD_Rank"].fillna(999) <= top_n
+
+    merged["Overlap_Status"] = np.select(
+        [
+            merged["In_US_TopN"] & merged["In_BD_TopN"],
+            merged["In_US_TopN"] & ~merged["In_BD_TopN"],
+            ~merged["In_US_TopN"] & merged["In_BD_TopN"],
+        ],
+        [
+            "Overlapping (Both in Top N)",
+            "Distinct — Ultra Sheer Only",
+            "Distinct — Beach Defense Only",
+        ],
+        default="Outside Both Top N"
+    )
+    merged["Rank_Diff (BD - US)"] = merged["BD_Rank"] - merged["US_Rank"]
+    merged["US_Sales_($M)"] = (merged["Ultra Sheer"] / 1e6).round(2)
+    merged["BD_Sales_($M)"] = (merged["Beach Defense"] / 1e6).round(2)
+    merged["US_Avg_Wk_($)"] = merged["Ultra Sheer_avg_wk"].round(0).astype(int)
+    merged["BD_Avg_Wk_($)"] = merged["Beach Defense_avg_wk"].round(0).astype(int)
+    merged["BD_per_$1_US"] = np.where(merged["Ultra Sheer"] > 0, (merged["Beach Defense"] / merged["Ultra Sheer"]).round(2), 0.0)
+
+    # Summary stats
+    us_set = set(merged[merged["In_US_TopN"]]["Geography"])
+    bd_set = set(merged[merged["In_BD_TopN"]]["Geography"])
+    ov_cnt = len(us_set & bd_set)
+    rank_corr = merged["Ultra Sheer"].rank().corr(merged["Beach Defense"].rank())
+
+    summary = {
+        "Season": season_label,
+        "Selected_Top_N": top_n,
+        "Overlapping_DMAs": ov_cnt,
+        "Overlap_%_of_Top_N": round(ov_cnt / top_n * 100, 1),
+        "Distinct_US_Only_Count": len(us_set - bd_set),
+        "Distinct_BD_Only_Count": len(bd_set - us_set),
+        "US_Sales_Covered_%": round(merged[merged["In_US_TopN"]]["Ultra Sheer"].sum() / merged["Ultra Sheer"].sum() * 100, 1),
+        "BD_Sales_Covered_%": round(merged[merged["In_BD_TopN"]]["Beach Defense"].sum() / merged["Beach Defense"].sum() * 100, 1),
+        "Rank_Order_Correlation": round(rank_corr, 4),
+    }
+
+    cols_out = [
+        "dma_id", "Geography", "Overlap_Status",
+        "US_Rank", "BD_Rank", "Rank_Diff (BD - US)",
+        "US_Sales_($M)", "BD_Sales_($M)", "US_Avg_Wk_($)", "BD_Avg_Wk_($)", "BD_per_$1_US"
+    ]
+    focus = merged[merged["Overlap_Status"] != "Outside Both Top N"][cols_out].sort_values("US_Rank")
+    return summary, focus
+
+pk_sum, pk_tbl   = build_season_overlap("Peak Season (May-Aug)", TOP_N)
+off_sum, off_tbl = build_season_overlap("Off-Season (Nov-Feb)", TOP_N)
+
+print(f"=== OVERLAP SUMMARY FOR TOP {TOP_N} DMAs (PEAK vs. OFF-SEASON) ===")
+display(pd.DataFrame([pk_sum, off_sum]))
+
+print(f"\n=== TABLE 1A: PEAK SEASON — OVERLAPPING DMAs (Both Ultra Sheer & Beach Defense in Top {TOP_N}) ===")
+display(pk_tbl[pk_tbl["Overlap_Status"] == "Overlapping (Both in Top N)"])
+
+print(f"\n=== TABLE 1B: PEAK SEASON — DISTINCT / NON-OVERLAPPING DMAs (In Top {TOP_N} for Only 1 Product) ===")
+display(pk_tbl[pk_tbl["Overlap_Status"] != "Overlapping (Both in Top N)"])
+
+print(f"\n=== TABLE 2A: OFF-SEASON — DISTINCT / NON-OVERLAPPING DMAs (In Top {TOP_N} for Only 1 Product) ===")
+display(off_tbl[off_tbl["Overlap_Status"] != "Overlapping (Both in Top N)"])
+
+print(f"\n=== TABLE 2B: OFF-SEASON — OVERLAPPING DMAs (Both Ultra Sheer & Beach Defense in Top {TOP_N}) ===")
+display(off_tbl[off_tbl["Overlap_Status"] == "Overlapping (Both in Top N)"])
+
+
+
+%md
+### Step 4.3 — Table 3: Every Month Across All 5 Years (2022–2026) — Overlap, Distinct DMAs & Monthly Changes
+- **Table 3A (Month-by-Month Summary — 59 Months):** For every individual month (`2022-01` to `2026-11`), shows:
+  - Season tag (`Peak`, `Shoulder`, `Off-Season`) and total sales (`$M`)
+  - Exact **Overlap Count & %** between Ultra Sheer and Beach Defense in that month
+  - Exact city names that are **Ultra Sheer Only** vs. **Beach Defense Only**
+  - **DMA Change Required vs. Fixed Overall List:** How many DMAs in that month's Top N *differ* from our 5-year fixed Top N list—and how much **extra % sales** switching DMAs every month actually gains (`Monthly_Dynamic_% - Fixed_List_%`).
+- **Table 3B (Full `Month × DMA` Detail Table):** Every DMA inside Top N for every single month across all 5 years, with monthly sales, ranks, and `Changed_vs_Fixed_TopN` flag.
+
+
+
+monthly_summary_rows = []
+monthly_dma_frames = []
+
+for ym_str, mdf in ym_df.groupby("year_month", sort=True):
+    yr_val = int(mdf["year"].iloc[0])
+    mo_val = int(mdf["month"].iloc[0])
+    seas_val = mdf["season"].iloc[0]
+
+    us_act = mdf[mdf["Ultra Sheer"] > 0].sort_values("Ultra Sheer", ascending=False).reset_index(drop=True)
+    us_act["US_Mth_Rank"] = us_act.index + 1
+
+    bd_act = mdf[mdf["Beach Defense"] > 0].sort_values("Beach Defense", ascending=False).reset_index(drop=True)
+    bd_act["BD_Mth_Rank"] = bd_act.index + 1
+
+    m = (
+        mdf.merge(us_act[["dma_id", "US_Mth_Rank"]], on="dma_id", how="left")
+           .merge(bd_act[["dma_id", "BD_Mth_Rank"]], on="dma_id", how="left")
+    )
+    m["In_US_TopN"] = m["US_Mth_Rank"].fillna(999) <= TOP_N
+    m["In_BD_TopN"] = m["BD_Mth_Rank"].fillna(999) <= TOP_N
+
+    us_set = set(m[m["In_US_TopN"]]["Geography"])
+    bd_set = set(m[m["In_BD_TopN"]]["Geography"])
+    ov_set = us_set & bd_set
+    us_only = sorted(us_set - bd_set)
+    bd_only = sorted(bd_set - us_set)
+
+    # Compare against Fixed 5-Year Overall Top N list ("DMA change required based on month?")
+    us_added_vs_fixed = sorted(us_set - FIXED_TOP_N_SET)
+    bd_added_vs_fixed = sorted(bd_set - FIXED_TOP_N_SET)
+
+    tot_us_m = m["Ultra Sheer"].sum()
+    tot_bd_m = m["Beach Defense"].sum()
+    us_dyn_cov   = m[m["In_US_TopN"]]["Ultra Sheer"].sum() / tot_us_m * 100 if tot_us_m else 0
+    us_fixed_cov = m[m["Geography"].isin(FIXED_TOP_N_SET)]["Ultra Sheer"].sum() / tot_us_m * 100 if tot_us_m else 0
+    bd_dyn_cov   = m[m["In_BD_TopN"]]["Beach Defense"].sum() / tot_bd_m * 100 if tot_bd_m else 0
+    bd_fixed_cov = m[m["Geography"].isin(FIXED_TOP_N_SET)]["Beach Defense"].sum() / tot_bd_m * 100 if tot_bd_m else 0
+
+    monthly_summary_rows.append({
+        "year_month": ym_str,
+        "year": yr_val,
+        "month": mo_val,
+        "Season": seas_val,
+        "US_Sales_($M)": round(tot_us_m / 1e6, 2),
+        "BD_Sales_($M)": round(tot_bd_m / 1e6, 2),
+        "Overlap_Count": len(ov_set),
+        "Overlap_%": round(len(ov_set) / TOP_N * 100, 1),
+        "US_Only_Count": len(us_only),
+        "BD_Only_Count": len(bd_only),
+        "Distinct_US_Only_DMAs": "; ".join(us_only) if us_only else "None",
+        "Distinct_BD_Only_DMAs": "; ".join(bd_only) if bd_only else "None",
+        "US_DMAs_Changed_vs_Fixed": len(us_added_vs_fixed),
+        "BD_DMAs_Changed_vs_Fixed": len(bd_added_vs_fixed),
+        "US_Extra_Sales_if_Monthly_Change_%": round(us_dyn_cov - us_fixed_cov, 2),
+        "BD_Extra_Sales_if_Monthly_Change_%": round(bd_dyn_cov - bd_fixed_cov, 2),
+    })
+
+    # Keep granular Month x DMA rows that belong to either Top N
+    m["Overlap_Status"] = np.select(
+        [m["In_US_TopN"] & m["In_BD_TopN"], m["In_US_TopN"], m["In_BD_TopN"]],
+        ["Overlapping (Both)", "Ultra Sheer Only", "Beach Defense Only"],
+        default="Outside"
+    )
+    m["In_Fixed_Overall_TopN"] = m["Geography"].isin(FIXED_TOP_N_SET)
+    sub_m = m[m["Overlap_Status"] != "Outside"][[
+        "year_month", "year", "month", "season", "dma_id", "Geography",
+        "Overlap_Status", "In_Fixed_Overall_TopN",
+        "US_Mth_Rank", "BD_Mth_Rank", "Ultra Sheer", "Beach Defense"
+    ]].rename(columns={"Ultra Sheer": "US_Month_Sales_($)", "Beach Defense": "BD_Month_Sales_($)"})
+    monthly_dma_frames.append(sub_m)
+
+tbl_3a = pd.DataFrame(monthly_summary_rows)
+tbl_3b = pd.concat(monthly_dma_frames, ignore_index=True).sort_values(["year_month", "US_Mth_Rank"])
+
+print(f"=== TABLE 3A: EVERY MONTH OF ALL 5 YEARS (2022–2026) — OVERLAP & MONTHLY DMA CHANGES (TOP {TOP_N}) ===")
+display(tbl_3a)
+
+print(f"\n=== TABLE 3B: GRANULAR MONTH × DMA DETAIL (TOP {TOP_N} ACROSS ALL 59 MONTHS) ===")
+display(tbl_3b)
+
+
+
+%md
+### Step 4.4 — Decision Scorecard for Yue: 1 Algorithm vs. 2 Separate Algorithms?
+This summary pulls exact metrics from Tables 1–3 for your chosen `Top N DMAs` to directly answer Yue's two modeling architecture questions:
+1. **Do we need to change the DMA list every month (`Off-Season` vs. `Peak Season`)?**
+   - Checks how much extra % sales switching DMAs every month actually captures vs. keeping **1 fixed Top-N DMA list** year-round.
+2. **Do we need 1 unified Geo algorithm or 2 separate algorithms (`Ultra Sheer` vs. `Beach Defense`)?**
+   - Compares overlap %, rank stability, and how many Top-N DMAs fall below `$1,000/week` in winter (where sparse winter data can destabilize a separate Beach Defense algorithm).
+
+
+
+# 1. Compare Static vs Monthly-Changing DMA list across Seasons
+seas_change_tbl = (
+    tbl_3a.groupby("Season", as_index=False)
+    .agg(
+        Months=("year_month", "count"),
+        Avg_Overlap_DMAs=("Overlap_Count", "mean"),
+        Avg_Overlap_Pct=("Overlap_%", "mean"),
+        Avg_US_DMAs_Swapped=("US_DMAs_Changed_vs_Fixed", "mean"),
+        Avg_BD_DMAs_Swapped=("BD_DMAs_Changed_vs_Fixed", "mean"),
+        Max_Extra_US_Sales_Gain_Pct=("US_Extra_Sales_if_Monthly_Change_%", "max"),
+        Max_Extra_BD_Sales_Gain_Pct=("BD_Extra_Sales_if_Monthly_Change_%", "max"),
+    )
+    .round(2)
+)
+
+print(f"=== SEASONAL SUMMARY OF MONTHLY DMA CHANGES (TOP {TOP_N} DMAs) ===")
+display(seas_change_tbl)
+
+# 2. Winter Signal-to-Noise Check (How many Top N DMAs have <$1,000/wk or <$500/wk in Off-Season?)
+off_check = off_tbl[off_tbl["Overlap_Status"] != "Outside Both Top N"].copy()
+us_low_1k = int((off_check[off_check["US_Rank"] <= TOP_N]["US_Avg_Wk_($)"] < 1000).sum())
+bd_low_1k = int((off_check[off_check["BD_Rank"] <= TOP_N]["BD_Avg_Wk_($)"] < 1000).sum())
+bd_low_500 = int((off_check[off_check["BD_Rank"] <= TOP_N]["BD_Avg_Wk_($)"] < 500).sum())
+
+# 3. Executive Algorithm Decision Table
+max_bd_gain = tbl_3a["BD_Extra_Sales_if_Monthly_Change_%"].max()
+max_us_gain = tbl_3a["US_Extra_Sales_if_Monthly_Change_%"].max()
+
+decision_rows = [
+    {
+        "Modeling Question": "1. Do we need different DMA lists by product?",
+        "Evidence from Data (Top " + str(TOP_N) + ")": (
+            f"Peak Overlap = {pk_sum['Overlap_%_of_Top_N']}% ({pk_sum['Overlapping_DMAs']}/{TOP_N}) | "
+            f"Off-Season Overlap = {off_sum['Overlap_%_of_Top_N']}% ({off_sum['Overlapping_DMAs']}/{TOP_N}) | "
+            f"Rank Corr = {pk_sum['Rank_Order_Correlation']} (Peak), {off_sum['Rank_Order_Correlation']} (Off-Season)"
+        ),
+        "Recommendation": (
+            "NO — Use 1 unified Top-N DMA list for both products."
+            if off_sum["Overlap_%_of_Top_N"] >= 80
+            else "REVIEW DISTINCT CITIES — Notable divergence in Off-Season."
+        ),
+    },
+    {
+        "Modeling Question": "2. Should we change the DMA list every month?",
+        "Evidence from Data (Top " + str(TOP_N) + ")": (
+            f"Switching DMAs monthly adds at most +{max_us_gain:.2f}% (Ultra Sheer) and "
+            f"+{max_bd_gain:.2f}% (Beach Defense) sales vs. keeping 1 fixed Top-{TOP_N} list."
+        ),
+        "Recommendation": (
+            "NO — Keep 1 fixed Top-N DMA list year-round (monthly list changes break time-series continuity for <2% gain)."
+            if max(max_bd_gain, max_us_gain) < 2.5
+            else "CONSIDER SEASONAL SPLIT — Meaningful shift (>2.5%) in monthly DMA capture."
+        ),
+    },
+    {
+        "Modeling Question": "3. 1 Unified Algorithm vs. 2 Separate Algorithms?",
+        "Evidence from Data (Top " + str(TOP_N) + ")": (
+            f"Winter DMAs <$1,000/wk: Ultra Sheer = {us_low_1k}/{TOP_N}, Beach Defense = {bd_low_1k}/{TOP_N} "
+            f"(<$500/wk = {bd_low_500}/{TOP_N}). Beach Defense swings 24x vs. Ultra Sheer 9x."
+        ),
+        "Recommendation": (
+            "1 UNIFIED CORE ALGORITHM (at Total NTG Sun / shared DMA structure) + separate seasonal flighting / platform check in Peak Summer (May-Aug), "
+            "because Beach Defense winter volume is sparse in smaller DMAs."
+        ),
+    },
+]
+
+print(f"\n=== FINAL DECISION SCORECARD FOR YUE (TOP {TOP_N} DMAs) ===")
+display(pd.DataFrame(decision_rows))
